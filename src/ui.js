@@ -1,7 +1,7 @@
 // DOM layer: menus, HUD, lobby, leaderboard, results. main.js drives it.
 
-import { BETS } from './economy.js';
 import { fmtDist, yd } from './clubs.js';
+import { formatAmount } from './rollerz.js';
 
 export function fmtTime(sec) {
   const m = Math.floor(sec / 60);
@@ -50,6 +50,13 @@ export class UI {
       btnPlay: $('btn-play'),
       toast: $('toast'),
       trail: $('trail'),
+      conn: $('conn'),
+      connMsg: $('conn-msg'),
+      connSpinner: $('conn-spinner'),
+      connRetry: $('conn-retry'),
+      connLobby: $('conn-lobby'),
+      devPanel: $('devpanel'),
+      devCheat: $('dev-cheat'),
     };
     this.trailCtx = this.el.trail.getContext('2d');
     this._sizeTrail();
@@ -58,8 +65,12 @@ export class UI {
     $('btn-howto').addEventListener('click', () => this.el.howto.classList.remove('hidden'));
     $('btn-howto-close').addEventListener('click', () => this.el.howto.classList.add('hidden'));
 
-    this.bet = BETS[1];
-    this._buildBetRow();
+    // Stakes and balance are the platform's, in minor units. Nothing is
+    // known until the session opens.
+    this.stakes = [];
+    this.bet = 0;
+    this.balance = 0;
+    this.currency = null;
     this._buildStepper();
     this._buildJoystick();
   }
@@ -126,18 +137,27 @@ export class UI {
   }
 
   // ---------- menu ----------
-  _buildBetRow() {
+  money(minor) {
+    return formatAmount(minor, this.currency);
+  }
+
+  /** Stakes come from the session; the chips are built once it is open. */
+  setStakes(amounts, currency, defaultAmount) {
+    this.currency = currency;
+    this.stakes = Array.isArray(amounts) ? amounts.slice().sort((a, b) => a - b) : [];
+    this.bet = this.stakes.includes(defaultAmount) ? defaultAmount : this.stakes[0] || 0;
     const row = $('bet-row');
     row.innerHTML = '';
-    for (const b of BETS) {
+    for (const amount of this.stakes) {
       const chip = document.createElement('div');
       chip.className = 'bet-chip';
-      chip.textContent = b;
-      chip.dataset.bet = b;
+      chip.textContent = this.money(amount);
+      chip.dataset.bet = String(amount);
       chip.addEventListener('click', () => {
-        this.bet = b;
+        if (amount > this.balance) return;
+        this.bet = amount;
         this._refreshChips();
-        this.onBetChange && this.onBetChange(b);
+        this.onBetChange && this.onBetChange(amount);
       });
       row.appendChild(chip);
     }
@@ -154,14 +174,68 @@ export class UI {
 
   setBalance(b) {
     this.balance = b;
-    $('menu-balance').textContent = Math.round(b);
-    $('hud-balance').textContent = Math.round(b);
-    if (this.bet > b) {
-      const ok = BETS.filter((x) => x <= b);
-      this.bet = ok.length ? ok[ok.length - 1] : BETS[0];
-    }
+    $('menu-balance').textContent = this.money(b);
+    $('hud-balance').textContent = this.money(b);
+    // keep the selection affordable
+    const affordable = this.stakes.filter((x) => x <= b);
+    if (this.bet > b) this.bet = affordable.length ? affordable[affordable.length - 1] : this.stakes[0] || 0;
     this._refreshChips();
-    this.el.btnPlay.textContent = b < BETS[0] ? 'CLAIM 1000 FREE COINS' : 'TEE OFF';
+    const broke = !this.stakes.length || b < this.stakes[0];
+    this.el.btnPlay.disabled = broke;
+    this.el.btnPlay.textContent = broke ? 'NOT ENOUGH BALANCE' : 'TEE OFF';
+  }
+
+  setPaytable(html) {
+    const el = $('paytable');
+    if (el) el.innerHTML = html;
+  }
+
+  /** Lock the menu while a play request is in flight. */
+  setPlayBusy(busy, label) {
+    this.el.btnPlay.disabled = busy || !this.stakes.length || this.balance < (this.stakes[0] || 0);
+    if (busy) this.el.btnPlay.textContent = label || 'DEALING IN…';
+    else this.setBalance(this.balance);
+  }
+
+  // ---------- connection / fatal ----------
+  showConnecting(msg = 'Connecting…') {
+    this.el.conn.classList.remove('hidden');
+    this.el.connSpinner.classList.remove('hidden');
+    this.el.connMsg.textContent = msg;
+    this.el.connRetry.classList.add('hidden');
+    this.el.connLobby.classList.add('hidden');
+  }
+
+  showConnError(msg, { onRetry, onLobby } = {}) {
+    this.el.conn.classList.remove('hidden');
+    this.el.connSpinner.classList.add('hidden');
+    this.el.connMsg.textContent = msg;
+    this.el.connRetry.classList.toggle('hidden', !onRetry);
+    this.el.connLobby.classList.toggle('hidden', !onLobby);
+    this.el.connRetry.onclick = onRetry || null;
+    this.el.connLobby.onclick = onLobby || null;
+  }
+
+  hideConn() {
+    this.el.conn.classList.add('hidden');
+  }
+
+  /** Test-outcome picker; only shown where the server offers cheats. */
+  buildDevPanel(outcomes) {
+    if (!outcomes || !outcomes.length) return;
+    this.el.devPanel.classList.remove('hidden');
+    this.el.devCheat.innerHTML = '<option value="">Random</option>';
+    for (const name of outcomes) {
+      const o = document.createElement('option');
+      o.value = name;
+      o.textContent = name;
+      this.el.devCheat.appendChild(o);
+    }
+  }
+
+  getCheat() {
+    const v = this.el.devCheat && this.el.devCheat.value;
+    return v || undefined;
   }
 
   setMenuHoleInfo(text) {
@@ -400,28 +474,31 @@ export class UI {
   }
 
   // ---------- results ----------
-  showResults({ pos, payout, bet, balance, standings, wheel, onAgain, onMenu }) {
+  // Amounts here are minor units straight off the round result.
+  showResults({ pos, win, stake, multiple, balance, standings, wheel, onAgain, onMenu }) {
     const r = this.el.results;
     r.classList.remove('hidden');
     const ordinal = ['1st', '2nd', '3rd', '4th', '5th'][pos - 1];
-    $('results-title').textContent = pos === 1 ? 'CHAMPION' : pos <= 3 ? 'IN THE MONEY' : 'CUT';
+    $('results-title').textContent = win > 0 ? (pos === 1 ? 'CHAMPION' : 'IN THE MONEY') : 'CUT';
     const posEl = $('results-pos');
     posEl.textContent = ordinal;
-    posEl.className = 'results-pos ' + (pos === 1 ? 'win' : pos > 3 ? 'lose' : '');
+    posEl.className = 'results-pos ' + (pos === 1 ? 'win' : win > 0 ? '' : 'lose');
     const wheelEl = $('results-wheel');
     wheelEl.classList.toggle('hidden', !wheel);
-    if (wheel) wheelEl.textContent = `WHEEL BONUS ×${wheel}`;
+    if (wheel) wheelEl.textContent = `WHEEL ×${fmtMult(wheel)}`;
     $('results-payout').innerHTML =
-      payout > 0 ? `+${payout.toFixed(0)} ${ICO.coin} (bet ${bet})` : `bet ${bet} lost`;
+      win > 0
+        ? `+${this.money(win)} <span class="dim">· ×${fmtMult(multiple)} on ${this.money(stake)}</span>`
+        : `${this.money(stake)} stake lost`;
     const ul = $('results-standings');
     ul.innerHTML = '';
     standings.forEach((s) => {
       const li = document.createElement('li');
       if (s.isPlayer) li.classList.add('me');
-      li.innerHTML = `<span class="pos">${['1st', '2nd', '3rd', '4th', '5th'][s.pos - 1]}</span><span class="dot" style="background:${s.color};width:12px;height:12px;border-radius:50%;align-self:center;flex:none"></span><span>${s.name}</span><span class="prize">${s.prize > 0 ? '+' + s.prize.toFixed(0) : ''}</span>`;
+      li.innerHTML = `<span class="pos">${['1st', '2nd', '3rd', '4th', '5th'][s.pos - 1]}</span><span class="dot" style="background:${s.color};width:12px;height:12px;border-radius:50%;align-self:center;flex:none"></span><span>${s.name}</span><span class="prize">${s.prize > 0 ? '+' + this.money(s.prize) : ''}</span>`;
       ul.appendChild(li);
     });
-    $('results-balance').textContent = Math.round(balance);
+    $('results-balance').textContent = this.money(balance);
     $('btn-again').onclick = () => {
       r.classList.add('hidden');
       onAgain();
@@ -431,4 +508,10 @@ export class UI {
       onMenu();
     };
   }
+}
+
+/** Trim a multiple for display: 2, 1.25, 49.98 — never 2.00 or 4.8700. */
+export function fmtMult(m) {
+  const n = Number(m) || 0;
+  return String(Math.round(n * 100) / 100);
 }

@@ -16,11 +16,19 @@ import {
   dejectedPose,
   idleUpdate,
 } from './golfer.js';
-import { MULTS, BETS, WHEEL, loadBalance, saveBalance, makeRig, botDistances, finalStandings } from './economy.js';
-import { UI, sleep, ICO, fmtTime } from './ui.js';
+import {
+  makeRigFromMultiple,
+  botDistances,
+  finalStandings,
+  buildWheelSectors,
+  cosmeticMultiple,
+  WHEEL_SECTORS,
+} from './economy.js';
+import * as rollerz from './rollerz.js';
+import { UI, sleep, ICO, fmtTime, fmtMult } from './ui.js';
 import { buildCart, disposeCart } from './cart.js';
 import { sfx } from './sfx.js';
-import { mulberry32, clamp, lerp, shuffle } from './rng.js';
+import { mulberry32, hashStr, clamp, lerp, shuffle } from './rng.js';
 
 // ------------------------------------------------------------------
 //  Renderer / scene
@@ -251,8 +259,8 @@ const DBG = new URLSearchParams(location.search).has('debug');
 const dlog = (...a) => DBG && console.log('[cut]', ...a);
 
 const ui = new UI();
-let balance = loadBalance();
-ui.setBalance(balance);
+// The platform owns the wallet; this mirrors it for display only.
+let balance = 0;
 
 const playerRig = buildGolfer(PLAYER_LOOK);
 playerRig.group.visible = false;
@@ -298,15 +306,28 @@ let celebrating = null;
 let dejected = null;
 let clockT = 0;
 
-// debug/test hook
+// debug/test hook. The outcome of a round is the server's, so there is no
+// way to force a finish here: use a test outcome (cheat) instead, which
+// the server honours only on a demo launch off production.
 window.__thecut = {
-  forceFinish: 0, // test-only: fix the drawn finishing position (1..5)
   autopilot: false, // test-only: cart steers itself to the ball
   get phase() {
     return phase;
   },
   get balance() {
     return balance;
+  },
+  get round() {
+    return game ? game.round : null;
+  },
+  get stakes() {
+    return ui.stakes;
+  },
+  get cheats() {
+    return rollerz.getCheats();
+  },
+  setCheat(name) {
+    if (ui.el.devCheat) ui.el.devCheat.value = name || '';
   },
   get cartWater() {
     return playerCart ? playerCart.cart.waterMix : 0;
@@ -327,7 +348,7 @@ window.__thecut = {
     return true;
   },
   startGame(bet) {
-    if (phase === 'menu') startGame(bet || ui.bet);
+    if (phase === 'menu') beginRound(bet || ui.bet);
   },
   // test-only: swap in a fresh random hole and view it from above
   galleryHole(idx = 0, low = false) {
@@ -666,17 +687,63 @@ function menuState() {
 
 ui.el.btnPlay.addEventListener('click', () => {
   if (phase !== 'menu') return;
-  if (balance < BETS[0]) {
-    balance = 1000;
-    saveBalance(balance);
-    ui.setBalance(balance);
-    ui.toast('Stake refilled — 1000 coins');
-    sfx.cash();
+  sfx.chipIn();
+  beginRound(ui.bet);
+});
+
+/**
+ * Commit the stake on the platform, then play the tournament out to the
+ * outcome the server returned. Nothing on screen decides the money: the
+ * round result arrives first and the five holes narrate it.
+ */
+async function beginRound(stake) {
+  if (!stake || stake > balance) {
+    ui.toast('Not enough balance for that stake');
     return;
   }
-  sfx.chipIn();
-  startGame(ui.bet);
-});
+  phase = 'dealing';
+  ui.setPlayBusy(true);
+
+  let round;
+  try {
+    round = await rollerz.playRound(stake, { cheat: ui.getCheat() });
+  } catch (err) {
+    phase = 'menu';
+    ui.setPlayBusy(false);
+    handleSdkError(err, () => beginRound(stake));
+    return;
+  }
+
+  dlog('round', round.roundId, 'band', round.band, 'multiple', round.multiple, 'win', round.totalWinAmount);
+  balance = round.balance;
+  ui.setBalance(balance);
+  rollerz.ragencyReset();
+  rollerz.log('info', 'round_started', {
+    stake,
+    band: round.band,
+    multiple: round.multiple,
+    round_id: round.roundId,
+  });
+
+  await startGame(round);
+}
+
+/** Route an SDK failure to the right screen. */
+function handleSdkError(err, retry) {
+  console.warn('[cut] sdk error', err);
+  if (rollerz.isSessionEnd(err)) {
+    ui.showConnError('Your session has ended. Relaunch the game from the lobby.', {
+      onLobby: err.lobbyUrl ? () => rollerz.exitToLobby(err) : null,
+    });
+    return;
+  }
+  const msg = rollerz.describeError(err);
+  if (rollerz.isRetryable(err) && retry) {
+    ui.toast(msg, 3000);
+  } else {
+    ui.showConnError(msg, { onRetry: retry || null });
+  }
+}
 
 // ------------------------------------------------------------------
 //  Game driver
@@ -684,21 +751,11 @@ ui.el.btnPlay.addEventListener('click', () => {
 
 let game = null;
 
-async function startGame(bet) {
-  if (balance < bet) {
-    ui.toast('Not enough coins');
-    return;
-  }
-  balance -= bet;
-  saveBalance(balance);
-  ui.setBalance(balance);
-
-  const grng = mulberry32((gameSeed ^ 0xbe77) >>> 0);
-  let rig = makeRig(grng);
-  const ff = window.__thecut && window.__thecut.forceFinish;
-  if (ff >= 1 && ff <= 5) {
-    while (rig.playerFinish !== ff) rig = makeRig(grng);
-  }
+async function startGame(round) {
+  // Choreography RNG is seeded from the round id, so the same round always
+  // plays out the same way — handy when replaying a reported outcome.
+  const grng = mulberry32((hashStr(round.roundId) ^ 0xbe77) >>> 0);
+  const rig = makeRigFromMultiple(round.multiple, grng);
   const fsw = window.__thecut && window.__thecut.forceSemiWinner;
   if (fsw === 'P') rig.semiWinnerIsPlayer = rig.playerFinish === 2;
   else if (fsw === 'B') rig.semiWinnerIsPlayer = false;
@@ -717,7 +774,8 @@ async function startGame(bet) {
   });
 
   game = {
-    bet,
+    round,
+    bet: round.stake,
     rng: grng,
     rig,
     botLooks,
@@ -725,6 +783,8 @@ async function startGame(bet) {
     playerAlive: true,
     holeIdx: 0,
     openerDone: false,
+    holesSurvived: 0,
+    revealed: false,
     dists: new Map(),
   };
   phase = 'lobby';
@@ -755,11 +815,14 @@ async function startGame(bet) {
     await boardPhase();
     dlog('hole', i + 1, 'done, playerAlive =', game.playerAlive);
     if (!game.playerAlive) break;
+    game.holesSurvived = i + 1;
+    reportShown();
   }
 
   if (game.playerAlive) {
     game.holeIdx = 4;
     await championHole();
+    game.holesSurvived = 5;
   }
   await showResults();
 }
@@ -2098,13 +2161,16 @@ async function boardPhase() {
 //  The Wheel (Champion's Hole) + results
 // ------------------------------------------------------------------
 
-const WHEEL_COLORS = {
-  1: ['#1e7a3c', '#27904a'],
-  1.25: ['#2f7fe0'],
-  1.5: ['#8d4fd3'],
-  2: ['#f2a03d'],
-  5: ['#ffd24a'],
-};
+// Sector colours by rank within the round's ladder: the deeper into the
+// ladder a band sits, the hotter it looks.
+const WHEEL_TIERS = ['#1e7a3c', '#2f7fe0', '#8d4fd3', '#f2a03d', '#ffd24a', '#ff5a4e'];
+
+function sectorColor(value, vals) {
+  const i = vals.indexOf(value);
+  // the exact paid multiple may sit between bands: colour it by magnitude
+  const rank = i >= 0 ? i : vals.filter((v) => v <= value).length - 1;
+  return WHEEL_TIERS[clamp(rank, 0, WHEEL_TIERS.length - 1)];
+}
 
 function makeWheelLabel(text, color) {
   const c = document.createElement('canvas');
@@ -2142,20 +2208,34 @@ function clearWheel() {
 function buildWheel() {
   clearWheel();
   const R = hole.greenR - 1.2;
-  const N = WHEEL.length;
+  // Sectors come from the live preset's ladder; the winning one carries
+  // the exact multiple this round paid.
+  const ladder = rollerz.getLadder();
+  const { sectors, winIdx } = buildWheelSectors(
+    ladder,
+    game.round.multiple,
+    game.rng,
+    WHEEL_SECTORS
+  );
+  game.wheelSectors = sectors;
+  game.wheelWinIdx = winIdx;
+  const uniq = [...new Set(sectors)].sort((a, b) => a - b);
+  const N = sectors.length;
   const seg = (Math.PI * 2) / N;
   const group = new THREE.Group();
   for (let k = 0; k < N; k++) {
     const geo = new THREE.CircleGeometry(R, 10, k * seg, seg);
     geo.rotateX(-Math.PI / 2);
-    const v = WHEEL[k];
-    const cols = WHEEL_COLORS[v];
-    const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: cols[k % cols.length] }));
+    const v = sectors[k];
+    const mesh = new THREE.Mesh(
+      geo,
+      new THREE.MeshLambertMaterial({ color: sectorColor(v, uniq) })
+    );
     group.add(mesh);
     const a = (k + 0.5) * seg;
     const holder = new THREE.Group();
     holder.rotation.y = a - Math.PI / 2;
-    const label = makeWheelLabel('×' + v, v >= 2 ? '#221b06' : '#ffffff');
+    const label = makeWheelLabel('×' + fmtMult(v), v >= 5 ? '#221b06' : '#ffffff');
     label.rotation.x = -Math.PI / 2;
     label.position.set(0, 0.05, -R * 0.68);
     holder.add(label);
@@ -2216,7 +2296,7 @@ async function resolveWheel() {
   // brake the wheel so the drawn sector stops under the ball
   const bp = playerBall.position;
   const phi = Math.atan2(bp.z - c.z, bp.x - c.x);
-  const aK = (game.rig.wheelIdx + 0.5) * wheelObj.seg;
+  const aK = (game.wheelWinIdx + 0.5) * wheelObj.seg;
   const cur = wheelObj.group.rotation.y;
   let target = -phi - aK;
   target = cur + ((((target - cur) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) + Math.PI * 8;
@@ -2234,20 +2314,49 @@ async function resolveWheel() {
     return k >= 1;
   });
 
-  const wv = WHEEL[game.rig.wheelIdx];
+  const wv = game.wheelSectors[game.wheelWinIdx];
   game.wheelResult = wv;
   dlog('wheel:', wv);
-  if (wv >= 1.5) {
+  // The wheel IS the champion's multiplier, so this is the moment the
+  // player first sees what the round pays. Tell Ragency what we showed,
+  // computed from the game's own state.
+  reportShown(wv);
+  if (wv >= 5) {
     sfx.cheer();
     spawnConfetti(bp);
   } else {
     sfx.onGreen();
   }
+  const prize = Math.round(game.bet * wv);
   await ui.showBanner(
-    `WHEEL ×${wv}`,
-    wv >= 5 ? 'JACKPOT!' : wv > 1 ? 'bonus on the champion’s prize' : 'no bonus — still the champion',
+    `WHEEL ×${fmtMult(wv)}`,
+    `${ui.money(prize)} — ${wv >= 25 ? 'JACKPOT!' : 'the champion’s prize'}`,
     2800
   );
+}
+
+/**
+ * What the game is showing the player as the payout, right now, derived
+ * from the game's own presentation state (never copied from the result).
+ * Ragency checks this against the round the server settled.
+ */
+function shownMultiplier() {
+  if (!game) return 0;
+  // A champion sees their multiplier on the wheel; everyone else only at
+  // the results screen. Before that, the game has shown no payout at all.
+  if (game.rig.playerFinish === 1) return game.wheelResult || 0;
+  return game.revealed && game.rig.playerFinish <= 3 ? game.round.multiple : 0;
+}
+
+function reportShown(overrideMult) {
+  if (!game) return;
+  const mult = overrideMult != null ? overrideMult : shownMultiplier();
+  rollerz.ragencyUpdate({
+    roundId: game.round.roundId,
+    multiplier: mult,
+    winAmount: Math.round(game.bet * mult),
+    score: game.holesSurvived || 0,
+  });
 }
 
 async function championHole() {
@@ -2275,39 +2384,108 @@ async function championHole() {
 }
 
 async function showResults() {
-  phase = 'done';
+  phase = 'settling';
   celebrating = null;
   dejected = null;
   const pos = game.rig.playerFinish;
-  const wheelMult = pos === 1 ? game.wheelResult || WHEEL[game.rig.wheelIdx] : 0;
-  const payout = pos === 1 ? game.bet * MULTS[0] * wheelMult : game.bet * MULTS[pos - 1];
-  if (payout > 0) {
-    balance += payout;
-    saveBalance(balance);
-    sfx.cash();
-  }
-  ui.setBalance(balance);
+  const round = game.round;
+  game.revealed = true;
 
+  // 1. Tell Ragency the round has been played out on screen, with what the
+  //    game showed — then settle with the platform. Reported once only,
+  //    even if a failed collect sends us back through here.
+  const shownMult = shownMultiplier();
+  const report = game.reported
+    ? null
+    : rollerz.ragencyReport({
+        roundId: round.roundId,
+        multiplier: shownMult,
+        winAmount: Math.round(game.bet * shownMult),
+        score: game.holesSurvived || 0,
+      });
+  game.reported = true;
+  if (report) {
+    window.__thecut.lastReport = report;
+    window.__thecut.lastShownMultiple = shownMult;
+  }
+  if (report && report.ok === false) {
+    // Our narration disagreed with the settled round: the payout below is
+    // still the server's, so the player is unaffected — but this is a bug.
+    console.warn('[cut] ragency mismatch', report);
+    rollerz.log('warn', 'ragency_mismatch', {
+      round_id: round.roundId,
+      shown_multiplier: shownMult,
+      expected: report.expected,
+    });
+  }
+  dlog('shown multiple', shownMult, 'vs round', round.multiple, 'ragency ok', report ? report.ok : 'n/a');
+
+  // 2. Collect: this is what actually pays the win. Only surface a
+  //    "paying out" screen if the network is actually slow about it.
+  let win = round.totalWinAmount;
+  const slow = setTimeout(() => ui.showConnecting('Paying out…'), 1200);
+  try {
+    const collected = await rollerz.collectRound(round.roundId);
+    clearTimeout(slow);
+    ui.hideConn();
+    balance = collected.balance;
+    if (collected.result && Number.isFinite(collected.result.totalWinAmount)) {
+      win = collected.result.totalWinAmount;
+    }
+  } catch (err) {
+    // The win is owed either way — the round is settled server-side. Keep
+    // the player here with a retry rather than dropping them to the menu.
+    clearTimeout(slow);
+    console.warn('[cut] collect failed', err);
+    if (rollerz.isSessionEnd(err)) {
+      ui.showConnError('Your session ended before the prize was paid. Relaunch from the lobby — the round is settled.', {
+        onLobby: err.lobbyUrl ? () => rollerz.exitToLobby(err) : null,
+      });
+    } else {
+      ui.showConnError(`${rollerz.describeError(err)} Your prize is safe — try again.`, {
+        onRetry: () => {
+          ui.hideConn();
+          showResults();
+        },
+      });
+    }
+    return;
+  }
+  if (win > 0) sfx.cash();
+  ui.setBalance(balance);
+  window.__thecut.lastWin = win;
+  window.__thecut.lastFinish = pos;
+  rollerz.logScore({
+    score: game.holesSurvived || 0,
+    playAmount: game.bet,
+    winAmount: win,
+    roundId: round.roundId,
+  });
+
+  phase = 'done';
+  const ladder = rollerz.getLadder();
   const standings = finalStandings(game.rig).map((s) => ({
     pos: s.pos,
     isPlayer: s.id === 'P',
     name: s.id === 'P' ? 'You' : botLook(s.id).name,
     color: s.id === 'P' ? PLAYER_LOOK.shirt : botLook(s.id).shirt,
-    // a winning bot's shown prize uses the wheel's expected value (x1.5)
-    prize: s.id === 'P' ? payout : game.bet * MULTS[s.pos - 1] * (s.pos === 1 ? 1.5 : 1),
+    // Opponents are scenery: their prizes are flavour, the player's is real.
+    prize:
+      s.id === 'P' ? win : Math.round(game.bet * cosmeticMultiple(s.pos, ladder, game.rng)),
   }));
 
   ui.showResults({
     pos,
-    payout,
-    bet: game.bet,
+    win,
+    stake: game.bet,
+    multiple: round.multiple,
     balance,
     standings,
-    wheel: pos === 1 ? wheelMult : null,
+    wheel: pos === 1 ? game.wheelResult : null,
     onAgain: () => {
       newMap();
       menuState();
-      if (balance >= ui.bet) startGame(ui.bet);
+      if (balance >= ui.bet) beginRound(ui.bet);
     },
     onMenu: () => {
       newMap();
@@ -2594,6 +2772,76 @@ function frame() {
 //  Boot
 // ------------------------------------------------------------------
 
+/** Describe the preset's ladder on the menu, read off the live session. */
+function refreshPaytable() {
+  const ladder = rollerz.getLadder();
+  const top = ladder && ladder.length ? ladder[ladder.length - 1] : null;
+  const preset = rollerz.getPresetName();
+  ui.setPaytable(
+    `Survive the cut · the wheel pays the champion` +
+      (top ? ` <b>up to ×${fmtMult(top)}</b>` : '') +
+      (DBG && preset ? ` <span class="rtp">${preset}</span>` : '')
+  );
+}
+
+async function connectToPlatform() {
+  ui.showConnecting('Connecting to the clubhouse…');
+  try {
+    const session = await rollerz.connect({
+      enableLogging: DBG,
+      platformEvents: {
+        // The platform can mute us or ask us to shut down.
+        MUTE_CHANGED: (msg) => sfx.setMuted(!!(msg && msg.payload && msg.payload.muted)),
+        GAME_CLOSE_REQUESTED: () => {
+          phase = 'closed';
+          ui.showConnError('Thanks for playing.', {});
+        },
+      },
+    });
+
+    // A round left open by a reload would block the next play.
+    await rollerz.settleAbandonedRound();
+
+    balance = rollerz.getBalance() || session.balance || 0;
+    ui.setStakes(rollerz.getPlayAmounts(), session.currency, session.defaultPlayAmount);
+    ui.setBalance(balance);
+    refreshPaytable();
+
+    // Test outcomes exist only on demo launches off production.
+    const cheats = rollerz.getCheats();
+    const list = cheats && cheats[rollerz.getChoice()];
+    if (list && list.length) ui.buildDevPanel(list);
+    if (DBG) rollerz.ragencyLogging(true);
+
+    dlog(
+      'session', session.sessionId,
+      '| mode', session.mode,
+      '| preset', rollerz.getPresetName(),
+      '| stakes', rollerz.getPlayAmounts().join(','),
+      '| ragency', rollerz.ragencyPresent()
+    );
+    if (!rollerz.ragencyPresent()) {
+      console.warn('[cut] Ragency script not loaded — rounds will not be verified.');
+    }
+
+    ui.hideConn();
+    phase = 'menu';
+  } catch (err) {
+    console.warn('[cut] connect failed', err);
+    if (rollerz.isSessionEnd(err)) {
+      ui.showConnError('Your session has ended. Relaunch the game from the lobby.', {
+        onLobby: err.lobbyUrl ? () => rollerz.exitToLobby(err) : null,
+      });
+    } else {
+      ui.showConnError(rollerz.describeError(err), {
+        onRetry: rollerz.isRetryable(err) ? connectToPlatform : null,
+      });
+    }
+  }
+}
+
 newMap();
 menuState();
+phase = 'connecting'; // the menu is behind the overlay until the session opens
 frame();
+connectToPlatform();

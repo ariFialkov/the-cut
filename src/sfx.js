@@ -1,8 +1,10 @@
 // Tiny WebAudio synth — no assets, works offline, safe to fail silently.
 
 let ctx = null;
+let muted = false; // the platform can mute the game at any time
 
 function ac() {
+  if (muted) return null;
   if (!ctx) {
     try {
       ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -55,6 +57,13 @@ function noiseBurst(dur, vol = 0.3, low = 400, high = 4000) {
 }
 
 export const sfx = {
+  setMuted(v) {
+    muted = !!v;
+    if (muted && ctx && ctx.suspend) ctx.suspend().catch(() => {});
+  },
+  isMuted() {
+    return muted;
+  },
   unlock() {
     ac();
   },

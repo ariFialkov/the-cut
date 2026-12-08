@@ -13,6 +13,10 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <link rel="stylesheet" href="styles.css" />
+  <!-- Rollerz platform SDK, then Ragency (same environment, in this order).
+       Swap test.rollerz.dev for prod.rollerz.dev before going live. -->
+  <script src="https://test.rollerz.dev/sdk/sdk.global.js"></script>
+  <script src="https://test.rollerz.dev/ragency/ragency.global.js"></script>
   <script type="importmap">
     { "imports": { "three": "./lib/three.module.js" } }
   </script>
@@ -33,7 +37,7 @@
         <div class="bet-panel">
           <div class="bet-label">YOUR BET <span class="balance"><span class="coin"></span> <b id="menu-balance">0</b></span></div>
           <div id="bet-row" class="bet-row"></div>
-          <div class="paytable">1st <b>×2.0 × wheel</b> · 2nd <b>×1.4</b> · 3rd <b>×0.4</b> <span class="rtp">RTP 96%</span></div>
+          <div class="paytable" id="paytable">Survive the cut to win · the wheel pays the champion</div>
         </div>
         <button id="btn-play" class="btn-primary">TEE OFF</button>
         <button id="btn-howto" class="btn-ghost">How to play</button>
@@ -55,7 +59,7 @@
           <li><b>Smooth</b> — jerky speed sprays your aim.</li>
         </ul>
         <p>Each hole, the golfer <b>furthest from the pin</b> is cut. Outlast everyone for the top prize.</p>
-        <p><b>The Wheel</b> — win it all and you tee off at a giant spinning prize wheel. Wherever your ball ends up, the wheel decides your bonus: <b>×1 up to ×5</b> on the champion's prize.</p>
+        <p><b>The Wheel</b> — win it all and you tee off at a giant spinning prize wheel. Balls stick where they land, and the sector under yours is your prize multiplier on the stake.</p>
         <button id="btn-howto-close" class="btn-primary">Got it</button>
       </div>
     </div>
@@ -137,6 +141,22 @@
         <button id="btn-again" class="btn-primary">PLAY AGAIN</button>
         <button id="btn-menu" class="btn-ghost">Menu</button>
       </div>
+    </div>
+
+    <!-- ============ CONNECTION / FATAL ============ -->
+    <div id="conn" class="overlay">
+      <div class="panel conn-panel">
+        <div class="conn-logo">THE<span>CUT</span></div>
+        <div id="conn-spinner" class="conn-spinner"></div>
+        <div id="conn-msg" class="conn-msg">Connecting…</div>
+        <button id="conn-retry" class="btn-primary hidden">RETRY</button>
+        <button id="conn-lobby" class="btn-ghost hidden">Back to lobby</button>
+      </div>
+    </div>
+
+    <div id="devpanel" class="devpanel hidden">
+      <label for="dev-cheat">Test outcome</label>
+      <select id="dev-cheat"></select>
     </div>
 
     <div id="toast" class="toast hidden"></div>

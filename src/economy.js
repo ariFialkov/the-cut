@@ -1,67 +1,125 @@
-// The betting math. The player's finishing position is drawn BEFORE the
-// race from a distribution whose expected payout equals RTP x bet, and the
-// bots are then choreographed around the player's real shots so the
-// predetermined result always lands. Skill shapes the show, not the outcome.
+// Outcome mapping.
+//
+// The server decides what a round pays; this module decides how the game
+// TELLS that story. Nothing here computes money. Given the exact multiple
+// the Rollerz Single Shot engine returned, it picks the finishing
+// position, who gets cut on which hole, and what the prize wheel shows —
+// then the existing choreography (bots hitting around the player, the
+// wheel braking) makes that outcome happen on screen.
+//
+//   multiple >= 2    -> 1st: survives to the wheel, which shows the multiple
+//   1 <= multiple < 2 -> 2nd: cut in the head-to-head (hole 4)
+//   0 <  multiple < 1 -> 3rd: cut in the time race (hole 3)
+//   multiple == 0     -> 4th or 5th: cut on hole 2 or hole 1
+//
+// The thresholds pick the story only. Every number the player is shown
+// comes from the exact multiple, so the two can never disagree.
 
 import { shuffle } from './rng.js';
 
-export const RTP = 0.96;
+export const CHAMPION_MIN = 2; // at or above this, the player wins the tournament
+export const RUNNER_UP_MIN = 1; // [1, 2) is a runner-up finish
 
-// Payout multiplier by finishing position (1st..5th). The champion's base
-// prize is then multiplied by the bonus wheel (below).
-export const MULTS = [2.0, 1.4, 0.4, 0, 0];
+// Used only when the live preset's ladder cannot be read off the session.
+const FALLBACK_LADDER = [0, 0.25, 0.5, 0.8, 1, 1.2, 1.5, 2, 5, 10, 25, 49.98];
 
-// Champion's Hole bonus wheel: 12 equal sectors, drawn uniformly.
-// E[wheel] = (7*1 + 2*1.25 + 1.5 + 2 + 5) / 12 = 18/12 = 1.5, so the
-// expected champion payout is 2.0 * 1.5 = 3.0x and total RTP stays
-// 0.2 * (2.0*1.5 + 1.4 + 0.4) = 0.96.
-export const WHEEL = [1, 1.25, 1, 2, 1, 1.5, 1, 5, 1, 1.25, 1, 1];
+export const WHEEL_SECTORS = 12;
 
-export const BETS = [10, 25, 50, 100, 250];
-
-const KEY = 'thecut-balance-v1';
-
-export function loadBalance() {
-  try {
-    const raw = localStorage.getItem(KEY);
-    if (raw !== null) {
-      const v = Number(raw);
-      if (Number.isFinite(v) && v >= 0) return v;
-    }
-  } catch {}
-  return 1000;
+export function finishFromMultiple(multiple, rng) {
+  if (multiple >= CHAMPION_MIN) return 1;
+  if (multiple >= RUNNER_UP_MIN) return 2;
+  if (multiple > 0) return 3;
+  return rng() < 0.5 ? 4 : 5;
 }
 
-export function saveBalance(b) {
-  try {
-    localStorage.setItem(KEY, String(Math.round(b * 100) / 100));
-  } catch {}
-}
-
-// Draw the script for a game: the player's finish, each bot's finish, and
-// the wheel sector that will come up if the player takes the title.
-// botFinish[i] is the finishing position of bot i (0..3).
-export function makeRig(rng) {
-  const playerFinish = 1 + Math.floor(rng() * 5);
+/**
+ * The script for one game, derived from the round's paid multiple.
+ * botFinish[i] is the finishing position of bot i (0..3).
+ */
+export function makeRigFromMultiple(multiple, rng) {
+  const playerFinish = finishFromMultiple(multiple, rng);
   const rest = [1, 2, 3, 4, 5].filter((p) => p !== playerFinish);
-  // Finals hitting order follows the semifinal: whoever wins hole 3 hits
-  // second in the head-to-head. The player may only win the semifinal when
-  // they are scripted to LOSE the final — then the bot opens with a dead-
-  // stiff shot the player provably cannot beat (the lip-out floor). When
-  // the player is scripted to WIN the final, the bot must hit last so it
-  // can react, which means the bot must take the semifinal.
+  // Finals honors: the player may only take the semifinal when they are
+  // scripted to lose the final, so the bot can open with a shot the
+  // player provably cannot beat.
   const semiWinnerIsPlayer = playerFinish === 2 ? rng() < 0.5 : false;
-  return {
-    playerFinish,
-    botFinish: shuffle(rng, rest),
-    semiWinnerIsPlayer,
-    wheelIdx: Math.floor(rng() * WHEEL.length) % WHEEL.length,
-  };
+  return { playerFinish, botFinish: shuffle(rng, rest), semiWinnerIsPlayer, multiple };
 }
 
-// Given the player's actual distance this round, produce each alive bot's
-// scripted distance so the right golfer misses the cut.
-// round: 0..3 (round r eliminates finishing position 5-r).
+/** Full standings (positions 1..5): 'P' for the player, 0..3 for bots. */
+export function finalStandings(rig) {
+  const arr = [{ id: 'P', pos: rig.playerFinish }];
+  rig.botFinish.forEach((pos, i) => arr.push({ id: i, pos }));
+  return arr.sort((a, b) => a.pos - b.pos);
+}
+
+// ------------------------------------------------------------------
+//  Prize wheel (hole 5)
+// ------------------------------------------------------------------
+
+function championValues(ladder) {
+  const src = Array.isArray(ladder) && ladder.length ? ladder : FALLBACK_LADDER;
+  const vals = src.filter((v) => v >= CHAMPION_MIN).sort((a, b) => a - b);
+  return vals.length ? vals : FALLBACK_LADDER.filter((v) => v >= CHAMPION_MIN);
+}
+
+/**
+ * Lay out the wheel for a champion's bonus shot. The sectors are the
+ * preset's champion-range bands (commonest at the bottom of the ladder),
+ * and the sector the ball will stop on carries the EXACT multiple the
+ * round paid — so the wheel never shows a number the payout contradicts.
+ */
+export function buildWheelSectors(ladder, exactMultiple, rng, n = WHEEL_SECTORS) {
+  const vals = championValues(ladder);
+  // weight the ladder so low bands fill most of the wheel
+  const weights = vals.map((_, i) => vals.length - i);
+  const total = weights.reduce((a, b) => a + b, 0);
+
+  let sectors = [];
+  vals.forEach((v, i) => {
+    const count = Math.max(1, Math.round((weights[i] / total) * n));
+    for (let k = 0; k < count; k++) sectors.push(v);
+  });
+  while (sectors.length > n) sectors.splice(sectors.lastIndexOf(vals[0]), 1);
+  while (sectors.length < n) sectors.push(vals[0]);
+
+  sectors = shuffle(rng, sectors);
+  const winIdx = Math.floor(rng() * n) % n;
+  sectors[winIdx] = exactMultiple;
+  return { sectors, winIdx };
+}
+
+// ------------------------------------------------------------------
+//  Cosmetic opponent prizes
+// ------------------------------------------------------------------
+
+function pickInRange(ladder, lo, hi, rng) {
+  const src = Array.isArray(ladder) && ladder.length ? ladder : FALLBACK_LADDER;
+  const band = src.filter((v) => v >= lo && v < hi);
+  if (!band.length) return lo;
+  return band[Math.floor(rng() * band.length) % band.length];
+}
+
+/**
+ * What an OPPONENT's prize is shown as. Flavour only — no opponent is a
+ * real wallet, and the player's own prize always comes from the round.
+ */
+export function cosmeticMultiple(pos, ladder, rng) {
+  if (pos === 1) return pickInRange(ladder, CHAMPION_MIN, Infinity, rng);
+  if (pos === 2) return pickInRange(ladder, RUNNER_UP_MIN, CHAMPION_MIN, rng);
+  if (pos === 3) return pickInRange(ladder, 0.01, RUNNER_UP_MIN, rng);
+  return 0;
+}
+
+// ------------------------------------------------------------------
+//  Per-hole bot choreography (unchanged: distances only, never money)
+// ------------------------------------------------------------------
+
+/**
+ * Given the player's actual distance this round, produce each alive bot's
+ * scripted distance so the right golfer misses the cut.
+ * round: 0..3 (round r eliminates finishing position 5-r).
+ */
 export function botDistances(rig, round, playerDist, aliveBotIdxs, rng) {
   const elimPos = 5 - round;
   const P = Math.max(playerDist, 0.6);
@@ -89,12 +147,4 @@ export function botDistances(rig, round, playerDist, aliveBotIdxs, rng) {
     }
   }
   return out;
-}
-
-// Full final standings (positions 1..5) as participant ids:
-// 'P' for the player, 0..3 for bots.
-export function finalStandings(rig) {
-  const arr = [{ id: 'P', pos: rig.playerFinish }];
-  rig.botFinish.forEach((pos, i) => arr.push({ id: i, pos }));
-  return arr.sort((a, b) => a.pos - b.pos);
 }

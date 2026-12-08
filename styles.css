@@ -343,3 +343,32 @@ button { font: inherit; color: inherit; border: 0; background: none; cursor: poi
   transform: translate(-50%, -50%);
   box-shadow: 0 3px 12px rgba(0, 0, 0, 0.4);
 }
+
+/* ---------- connection / fatal overlay ---------- */
+#conn { z-index: 10; pointer-events: auto; }
+.conn-panel { text-align: center; }
+.conn-logo { font-size: 40px; font-weight: 900; letter-spacing: 0.04em; margin-bottom: 18px; }
+.conn-logo span { color: var(--green); }
+.conn-spinner {
+  width: 38px; height: 38px; margin: 0 auto 16px;
+  border: 4px solid rgba(255, 255, 255, 0.15);
+  border-top-color: var(--green);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.conn-msg { font-size: 14px; font-weight: 600; line-height: 1.5; opacity: 0.9; }
+
+/* ---------- test-outcome panel (non-production only) ---------- */
+.devpanel {
+  position: absolute; top: calc(8px + var(--sat)); left: 50%; transform: translateX(-50%);
+  background: rgba(8, 16, 13, 0.9); border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 10px; padding: 5px 9px; z-index: 9;
+  display: flex; align-items: center; gap: 7px; pointer-events: auto;
+  font-size: 10px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase;
+}
+.devpanel select {
+  background: #0c1512; color: #f2f6f3; border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 6px; padding: 3px 5px; font-size: 11px; font-weight: 700;
+}
+.stake-note { font-size: 11px; opacity: 0.7; text-align: center; margin-top: 2px; }

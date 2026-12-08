@@ -1,6 +1,8 @@
 # ⛳ The Cut
 
-A 3D closest-to-the-pin betting game, playable as a PWA on mobile and desktop.
+A 3D golf betting game for the **Rollerz platform**, playable on mobile and
+desktop. All money is settled by the platform's Single Shot math engine; the
+game only narrates the outcome.
 
 Five golfers tee it up on five procedurally generated par-3s. Each hole is a
 closest-to-the-pin contest — the golfer furthest from the pin **misses the cut**
@@ -13,12 +15,24 @@ static server and open it:
 
 ```bash
 python3 -m http.server 8000
-# → http://localhost:8000
+# -> http://localhost:8000
 ```
 
-Everything (including Three.js, vendored in `lib/`) is served locally and
-pre-cached by the service worker, so once loaded the game works fully offline
-and can be installed to the home screen / desktop as a PWA.
+Opened with no launch parameters against the **testing** SDK environment, the
+page runs as a demo session with a play balance, so local development needs
+nothing else. Production refuses an unlaunched page: there, the platform
+launches the game in an iframe.
+
+Everything except the SDK is served locally (Three.js is vendored in `lib/`).
+The two Rollerz scripts in `index.html` must point at the same environment:
+
+```html
+<script src="https://test.rollerz.dev/sdk/sdk.global.js"></script>
+<script src="https://test.rollerz.dev/ragency/ragency.global.js"></script>
+```
+
+Swap `test.rollerz.dev` for `prod.rollerz.dev` before shipping. That is the
+only change needed to go live.
 
 > Requires a browser with import-map support (Chrome 89+, Safari 16.4+, Firefox 108+).
 
@@ -54,65 +68,102 @@ Each hole of a game is a different contest:
    green the cart parks and the last stretch is on foot. Slowest to hole out
    is cut. No fast-forward here — time is the score.
 4. **Head-to-head** — closest to the pin; the semifinal winner hits second.
-5. **The Wheel** — the champion's bonus shot at the prize wheel. The wheel
-   plays like a dart board: balls stick where they land, and the wheel brakes
-   so the pre-drawn sector stops under the ball.
+5. **The Wheel** — the champion's shot at the prize wheel, which carries the
+   round's multiplier. It plays like a dart board: balls stick where they
+   land, and the wheel brakes so the paying sector stops under the ball.
 
-## The betting model (read this before auditing the "AI")
+## The betting model
 
-This is a **simulated-multiplayer betting game**, not a skill contest. The four
-opponents are bots, and the game is engineered so the *outcome* is
-deterministic while the *show* is real:
+**The platform decides every payout. This game never computes money.**
 
-- Before the lobby even fills, the player's finishing position (1st–5th) is
-  drawn uniformly (20% each), along with the bonus-wheel sector used if they
-  win. Payout multipliers by position are **×2.0×wheel / ×1.4 / ×0.4 / ×0 /
-  ×0**, where the 12-sector wheel `[×1 ×7, ×1.25 ×2, ×1.5, ×2, ×5]` has
-  `E[wheel] = 1.5`. Expected return is
-  `0.2 × (2.0×1.5 + 1.4 + 0.4) = 0.96` — a **96% RTP**, independent of skill,
-  with no leakage from the wheel. Prizes scale linearly with the bet.
-- Each bot is also assigned a finishing position, which fixes exactly who gets
-  cut on every hole. The four opponents are drawn per game from a bank of ten
-  parody pros (articulated low-poly rigs with distinct outfits).
-- Stroke play and the race stay deterministic the same way: each player
-  stroke's outcome is pre-simulated at contact, so the holing stroke is known
-  the moment it is struck. Bots that must beat the player hole out on that
-  same concurrent stroke (in the race, they drop their putt during the
-  player's ball flight); bots that must lose stall near the green and finish
-  just behind — one stroke worse, or a few seconds slower. On the player's
-  elimination holes every bot also outdrives their tee shot so the stroke-play
-  tiebreak can never rescue them.
-- The head-to-head final honors the semifinal: whoever wins hole 3 hits
-  **second** in the final. The player may only be dealt the semifinal win when
-  they are scripted to lose the final — the bot then opens with a sub-2-foot
-  dart that the player's lip-out floor provably cannot beat. When the player is
-  scripted to win the final, the bot takes the semifinal so it hits last and
-  can react to the player's real shot.
-- The player's shot is fully physically simulated — your swing quality decides
-  where your ball actually lands. Because the integrator is deterministic, the
-  outcome is pre-simulated at the instant of contact, so all five golfers tee
-  off simultaneously from their own gates: bot shots are real physics flights
-  whose launch speed is *solved* (bisection over pre-simulations) to bounce and
-  roll to a resting spot on the scripted side of the player's ball. On the
-  player's elimination hole every remaining bot sneaks inside them (a would-be
-  ace "lips out" so the script can never be beaten); otherwise the doomed bot
-  always finishes farthest. The head-to-head final is sequential for drama:
-  player first, then the last bot answers.
-- Positions 1–4 are decided across holes 1–4 (one cut per hole). Hole 5 is
-  **The Wheel** — the champion tees off at a giant spinning prize wheel sunk
-  into the green. Wherever the ball rests, the wheel brakes so the pre-drawn
-  sector lands under it; a miss gets a free drop. Every sector pays at least
-  ×1 of the champion prize.
+Each round is one play on the Rollerz **Single Shot** engine
+(`sdk.Engines.SINGLE_SHOT`), a single-request engine: the stake goes to the
+server, and the result comes back with the multiple it pays. The five-hole
+tournament is pure presentation layered on that one number.
 
-Balance is stored locally (`localStorage`) and starts at 1000 coins — this is a
-demo economy with a free refill when you bust.
+```
+TEE OFF -> sdk.play(stake) -> multiple
+             |
+             +-- map to a finishing position, play 5 holes to reach it
+             |
+        ragency.reportResult(what the screen showed)
+             |
+        sdk.collect(roundId)  <- this is what pays the win
+```
+
+The outcome mapping (`src/economy.js`) is monotone, so a better finish always
+pays more:
+
+| Paid multiple | Finish | Story |
+|---|---|---|
+| `>= 2` | 1st | survives to the wheel, which shows the multiple |
+| `[1, 2)` | 2nd | cut in the head-to-head (hole 4) |
+| `(0, 1)` | 3rd | cut in the time race (hole 3) |
+| `0` | 4th or 5th | cut on hole 2 or hole 1 |
+
+The thresholds pick the *story* only. Every number shown to the player comes
+from the exact multiple the round paid, so the two can never disagree:
+
+- **The wheel is the champion's multiplier**, not a bonus on a base. Its
+  sectors are the preset's champion-range bands, and the sector the ball stops
+  on carries the exact multiple paid. The wheel brakes to land it there.
+- Opponent prizes on the standings are flavour, clearly derived from the
+  ladder; only the player's own prize is real.
+- Balance comes from the session, then from each `play`/`collect` result.
+  Nothing is stored locally.
+
+### RTP is the preset's, not the game's
+
+RTP now belongs to the platform. Single Shot publishes its ladders in
+`session.presets`, and the game reads whichever is in force — switching
+presets needs no other code change. `PREFERRED_PRESET` in `src/rollerz.js`
+selects one:
+
+| Preset | Bands | RTP |
+|---|---|---|
+| `classic` | 0, 0.5, 1, 2, 5, 20 | 0.95 |
+| `steady` | 0, 0.5, 1, 1.5, 2, 3 | 0.95 |
+| `spiky` | 0, 1, 2, 5, 20, 100 | 0.95 |
+| `always-pays` | 0.2, 0.5, 1, 2, 5 | 0.95 |
+| `ragency` (current) | 0, 0.25, 0.5, 0.8, 1, 1.2, 1.5, 2, 5, 10, 25, 49.98 | **~0.99** |
+
+`ragency` is the current default: its 12 bands give the richest wheel and the
+finest spread of finishes. Note its published probabilities put ~99% RTP and a
+middle-heavy shape on the game — with it, the player finishes 2nd or 3rd about
+90% of rounds, is cut early only ~6%, and wins the tournament ~4%. A 95%
+preset such as `classic` makes eliminations far more dramatic. Confirm the
+intended preset with the Rollerz team before launch.
+
+### Ragency
+
+`ragency.global.js` verifies that what the game showed matches what the server
+settled. The game reports **its own** computation of the shown payout — the
+wheel's sector value times the stake — never a copy of the result, so a
+mismatch would be a real bug. `updateWin` fires as the round progresses, and
+`reportResult` once before `collect`. A mismatch is logged (and surfaced as
+`client_ragency_mismatch`); the player is still paid the server's amount.
+
+### Errors and recovery
+
+`src/rollerz.js` is the only module that touches the SDK. It handles the codes
+the docs call out: session-end codes send the player to `err.lobbyUrl`,
+connection failures get a retry button, `collect` retries with backoff (a
+repeat collect for the same round is safe), and a round left open by a reload
+is collected on the next startup so it cannot block the next play.
+
+### Testing a specific outcome
+
+On a demo launch off production, the server offers test outcomes. The game
+shows a picker (top centre) listing `NO_WIN`, `TOP_BAND` and `BAND_0`…
+`BAND_11`; pick one and the next round lands in that band. The picker only
+appears where `sdk.getCheats()` answers, so it is absent in production.
 
 ## Code map
 
 ```
 index.html            shell, DOM for all screens, import map
 styles.css            all UI styling
-sw.js                 offline cache (PWA)
+sw.js                 asset cache (network-first; the backend is live)
 manifest.json         PWA manifest
 lib/three.module.js   vendored Three.js
 src/
@@ -121,7 +172,9 @@ src/
   physics.js    ball flight (drag/lift/curve/wind), bounce & roll, club calibration
   swing.js      swing gesture capture + stroke analysis → shot parameters
   golfer.js     low-poly golfer construction + pose/animation rig
-  economy.js    RTP draw, payout table, bot distance scripting
+  cart.js       golf cart / boat transform
+  rollerz.js    the ONLY module that talks to the Rollerz SDK (money lives here)
+  economy.js    maps the paid multiple to a finishing position + wheel layout
   ui.js         DOM manipulation for every screen
   sfx.js        WebAudio synth (no audio assets)
   rng.js        seeded RNG + value noise
@@ -130,6 +183,9 @@ tools/gen_icons.py    regenerates the PWA icons (stdlib only)
 
 ### Debug hooks
 
-Append `?debug` for console logging of the rigged script and per-hole results.
-`window.__thecut` exposes `phase`, `balance`, `autoSwing(quality)`,
-`startGame(bet)` and `forceFinish` for automated testing.
+Append `?debug` for console logging of the round, the rigged script and
+per-hole results (and Ragency's own `[Ragency]` lines). `?seed=N` pins course
+generation. `window.__thecut` exposes `phase`, `balance`, `round`, `stakes`,
+`cheats`, `setCheat(name)`, `autoSwing(quality)`, `autopilot` and
+`startGame(stake)` for automated testing. There is no way to force a payout
+from the client: the outcome is the server's, so use a test outcome instead.
