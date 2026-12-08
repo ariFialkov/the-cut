@@ -143,6 +143,12 @@ mismatch would be a real bug. `updateWin` fires as the round progresses, and
 `reportResult` once before `collect`. A mismatch is logged (and surfaced as
 `client_ragency_mismatch`); the player is still paid the server's amount.
 
+One non-obvious detail: report the multiplier as **`winAmount / stake`**, not
+the engine's raw `data.multiple`. Ragency derives what it expects from the
+rounded payout, so a band paying `24991` on a `500` stake is `49.982x` even
+though `data.multiple` reads `49.98112964…`. Sending the raw multiple is
+flagged as a payout mismatch even when the money is exactly right.
+
 ### Errors and recovery
 
 `src/rollerz.js` is the only module that touches the SDK. It handles the codes

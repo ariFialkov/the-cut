@@ -2348,13 +2348,26 @@ function shownMultiplier() {
   return game.revealed && game.rig.playerFinish <= 3 ? game.round.multiple : 0;
 }
 
+/**
+ * The payout the game is showing, as Ragency wants it: the win in minor
+ * units, and the multiplier that win represents of the stake. Deriving
+ * the multiplier from the rounded win (rather than passing the engine's
+ * raw multiple) is what makes the two agree — a 49.98113x band paying
+ * 24991 on a 500 stake IS 49.982x of what was played.
+ */
+function shownPayout(overrideMult) {
+  const mult = overrideMult != null ? overrideMult : shownMultiplier();
+  const winAmount = Math.round(game.bet * mult);
+  return { winAmount, multiplier: game.bet > 0 ? winAmount / game.bet : 0 };
+}
+
 function reportShown(overrideMult) {
   if (!game) return;
-  const mult = overrideMult != null ? overrideMult : shownMultiplier();
+  const { winAmount, multiplier } = shownPayout(overrideMult);
   rollerz.ragencyUpdate({
     roundId: game.round.roundId,
-    multiplier: mult,
-    winAmount: Math.round(game.bet * mult),
+    multiplier,
+    winAmount,
     score: game.holesSurvived || 0,
   });
 }
@@ -2395,12 +2408,13 @@ async function showResults() {
   //    game showed — then settle with the platform. Reported once only,
   //    even if a failed collect sends us back through here.
   const shownMult = shownMultiplier();
+  const shown = shownPayout();
   const report = game.reported
     ? null
     : rollerz.ragencyReport({
         roundId: round.roundId,
-        multiplier: shownMult,
-        winAmount: Math.round(game.bet * shownMult),
+        multiplier: shown.multiplier,
+        winAmount: shown.winAmount,
         score: game.holesSurvived || 0,
       });
   game.reported = true;
@@ -2478,7 +2492,8 @@ async function showResults() {
     pos,
     win,
     stake: game.bet,
-    multiple: round.multiple,
+    // the multiple the prize actually represents of the stake
+    multiple: game.bet > 0 ? win / game.bet : 0,
     balance,
     standings,
     wheel: pos === 1 ? game.wheelResult : null,
